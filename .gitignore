@@ -1,0 +1,13 @@
+.env
+**/.env
+__pycache__/
+**/__pycache__/
+code/cache/
+code/traces/
+output.csv
+code.zip
+chat_transcript.zip
+agent-trace.zip
+agent-trace/
+copilot-session*.json
+submission-stage/

@@ -1,0 +1,1 @@
+# Pure Python 3.9+ standard library only (zero external pip dependencies required).
