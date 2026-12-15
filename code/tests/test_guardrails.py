@@ -8,7 +8,11 @@ REPO_ROOT = CODE_DIR.parent
 sys.path.insert(0, str(CODE_DIR))
 sys.path.insert(0, str(CODE_DIR / "evaluation"))
 
-from agent import _validate_allocations_override
+from agent import (
+    _validate_allocations_override,
+    _validate_llm_json_shape,
+    validate_plan,
+)
 from data_layer import DatasetStore
 from evaluation.independent_audit import IndependentAllocationAuditor
 from optimizer import _extract_min_outcomes_rule, evaluate_and_optimize
@@ -113,6 +117,39 @@ class MinimumOutcomeGuardTests(unittest.TestCase):
         )
         self.assertTrue(any("not safely parseable" in issue for issue in result["issues"]))
         self.assertTrue(any("candidate eligibility" in issue for issue in result["issues"]))
+
+    def test_unified_validator_rejects_malformed_or_duplicate_allocations(self) -> None:
+        context = self.store.build_case_evidence(self.request)
+        opt = evaluate_and_optimize(context)
+
+        malformed = [{"ad_variant_id": "ad_41", "scope": {"scope_id": "scope_333"}, "allocation_usd": True}]
+        self.assertIsNone(validate_plan(malformed, context, opt, require_candidate_set=True))
+
+        if opt["allocations"]:
+            duplicate = [opt["allocations"][0], opt["allocations"][0]]
+            self.assertIsNone(validate_plan(duplicate, context, opt, require_candidate_set=True))
+
+        self.assertIsNotNone(
+            validate_plan(opt["allocations"], context, opt, require_candidate_set=True)
+        )
+
+    def test_llm_json_shape_rejects_wrong_field_types(self) -> None:
+        valid = {
+            "creative_recommendations": [],
+            "comparisons": [],
+            "evidence_refs": [],
+            "rationale": "Deterministic rationale.",
+            "allocation_override": None,
+        }
+        self.assertTrue(_validate_llm_json_shape(valid))
+
+        malformed = dict(valid)
+        malformed["evidence_refs"] = {}
+        self.assertFalse(_validate_llm_json_shape(malformed))
+
+        malformed = dict(valid)
+        malformed["rationale"] = {"text": "not a string"}
+        self.assertFalse(_validate_llm_json_shape(malformed))
 
     def test_independent_auditor_matches_existing_output_metrics(self) -> None:
         with (REPO_ROOT / "output.csv").open("r", encoding="utf-8", newline="") as fh:

@@ -23,7 +23,9 @@ The system separates **deterministic calculation and guardrail enforcement** fro
    - Uses Python's standard library (`urllib.request`) to call the configured OpenAI-compatible endpoint (`LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`) with structured JSON output (`response_format: {"type": "json_object"}`).
    - Selectively attaches `.jpg` creative assets from `dataset/media/` only when the request involves visual or creative inspection.
    - Generates `creative_recommendations_json`, `comparisons_json` (analyzed A/B tests and proposed follow-up designs with test budget/deadline checks), `evidence_refs_json`, and `rationale`.
-   - Accepts allocation overrides only for pairs in the optimizer's finalized candidate set, then checks caps and budget. This prevents an override from bypassing a deterministic eligibility rejection.
+   - Routes deterministic, fallback, and LLM allocation plans through one strict `validate_plan()` gate that requires optimizer-candidate membership, confirmed evidence, scope/ad eligibility, per-pair and combined scope caps, duplicate-pair rejection, finite positive amounts, and budget reconciliation.
+   - Rejects malformed top-level LLM JSON before field access and strictly validates nested string/list types in creative recommendations, A/B comparisons, and evidence references.
+   - Builds case-specific deterministic fallback creative and proposed-test fields from grounded ad copy, CTA, funded pairs, and observed A/B evidence, without inventing approval or metrics.
    - Validates every output against deterministic caps, budgets, and `valid_source_ids`, with deterministic fallback on repeated API failures.
 4. **Resumable Runner & Evaluator (`main.py`, `evaluation/main.py`)**
    - `main.py` supports `--rpm` rate-limit pacing, JSONL checkpointing (`cache/runs.jsonl`), trace logging (`traces/traces.jsonl`), and deterministic UTF-8/LF `output.csv` generation.

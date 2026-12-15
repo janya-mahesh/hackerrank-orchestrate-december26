@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from pathlib import Path
 from typing import Any
@@ -320,8 +321,45 @@ def _deterministic_fallback(context: dict[str, Any], opt: dict[str, Any]) -> dic
             "finding": f"Completed comparison {ab['comparison_id']} reported on {ab['reported_on']}.",
         })
 
+    q_lower = req["question"].lower()
+    funded_ids = {a["ad_variant_id"] for a in allocs}
+    creative_recs = []
+    if any(word in q_lower for word in ("copy", "headline", "cta", "call to action", "creative", "image", "visual")):
+        delivered_ids = {d["ad_id"] for d in context["deliveries"]}
+        for ad in context["ads"]:
+            if ad["ad_id"] not in delivered_ids or ad["ad_id"] not in funded_ids:
+                continue
+            if "cta" in q_lower or "call to action" in q_lower:
+                element = "call-to-action"
+                reference = ad.get("cta") or ""
+                proposed = f"Preserve the evidenced offer and test copy variants for the exact CTA: {reference}"
+            else:
+                element = "creative copy"
+                reference = ad.get("ad_copy") or ""
+                proposed = f"Preserve approved product claims and test only a case-specific copy variant of: {reference}"
+            creative_recs.append({
+                "ad_variant_id": ad["ad_id"],
+                "element": element,
+                "proposed_change": proposed,
+                "reference": reference,
+                "source_id": ad["ad_id"],
+                "reason": "Recommendation is grounded in the funded ad's observed creative and remains subject to campaign approval.",
+            })
+
+    if any(word in q_lower for word in ("test", "experiment", "a/b", "ab test")) and not comps:
+        arms = [ad_id for ad_id in sorted(funded_ids)]
+        if len(arms) >= 2:
+            comps.append({
+                "status": "proposed",
+                "comparison_id": None,
+                "arms": arms,
+                "varied": ["funded ad creative"],
+                "held_fixed": ["audience", "placement", "spend", "reporting window"],
+                "decision_rule": "Use the predeclared primary metric and secondary limit; leave budget unallocated if evidence remains ambiguous.",
+            })
+
     return {
-        "creative_recommendations": [],
+        "creative_recommendations": creative_recs,
         "comparisons": comps,
         "evidence_refs": _deterministic_evidence_refs(context, opt),
         "rationale": rationale,
@@ -337,6 +375,18 @@ def _validate_allocations_override(
     """Validate optional LLM allocation override against strict eligibility, caps, and budget."""
     if not isinstance(override, list):
         return None
+    return validate_plan(override, context, opt, require_candidate_set=True)
+
+
+def validate_plan(
+    allocations: Any,
+    context: dict[str, Any],
+    opt: dict[str, Any],
+    require_candidate_set: bool = False,
+) -> list[dict[str, Any]] | None:
+    """Single validation gate for deterministic, fallback, and LLM allocation plans."""
+    if not isinstance(allocations, list):
+        return None
     req = context["request"]
     budget_usd = float(req["budget_usd"])
     scopes_by_id = {s["scope_id"]: s for s in context["scopes"]}
@@ -351,19 +401,31 @@ def _validate_allocations_override(
     validated: list[dict[str, Any]] = []
     total = 0.0
     scope_totals: dict[str, float] = {}
-    for item in override:
+    seen_pairs: set[tuple[str, str]] = set()
+    for item in allocations:
         if not isinstance(item, dict):
             return None
         ad_id = item.get("ad_variant_id")
         scope_obj = item.get("scope") or {}
         sid = scope_obj.get("scope_id") if isinstance(scope_obj, dict) else None
         amt = item.get("allocation_usd")
-        if not ad_id or not sid or not isinstance(amt, (int, float)) or amt <= 0:
+        if (
+            not isinstance(ad_id, str)
+            or not isinstance(sid, str)
+            or isinstance(amt, bool)
+            or not isinstance(amt, (int, float))
+            or not math.isfinite(float(amt))
+            or amt <= 0
+        ):
             return None
+        pair = (ad_id, sid)
+        if pair in seen_pairs:
+            return None
+        seen_pairs.add(pair)
         scope = scopes_by_id.get(sid)
         ad = ads_by_id.get(ad_id)
         dm = dm_map.get((ad_id, sid))
-        if (ad_id, sid) not in candidate_pairs:
+        if require_candidate_set and pair not in candidate_pairs:
             return None
         if not scope or int(scope.get("eligible") or 0) != 1:
             return None
@@ -406,8 +468,12 @@ def _sanitize_creative_recs(raw: Any, valid_source_ids: set[str], ads_by_id: dic
         ad_id = item.get("ad_variant_id")
         if ad_id is not None and ad_id not in ads_by_id:
             ad_id = None
-        element = str(item.get("element") or "").strip()
-        proposed = str(item.get("proposed_change") or "").strip()
+        element_value = item.get("element")
+        proposed_value = item.get("proposed_change")
+        if not isinstance(element_value, str) or not isinstance(proposed_value, str):
+            continue
+        element = element_value.strip()
+        proposed = proposed_value.strip()
         if not element or not proposed:
             continue
         rec: dict[str, Any] = {
@@ -439,9 +505,18 @@ def _sanitize_comparisons(
         status = str(item.get("status") or "").strip().lower()
         if status not in ("analyzed", "proposed"):
             continue
-        arms = [str(x) for x in (item.get("arms") or []) if str(x).strip()]
-        varied = [str(x) for x in (item.get("varied") or []) if str(x).strip()]
-        held_fixed = [str(x) for x in (item.get("held_fixed") or []) if str(x).strip()]
+        raw_arms = item.get("arms")
+        raw_varied = item.get("varied")
+        raw_held_fixed = item.get("held_fixed")
+        if not isinstance(raw_arms, list) or not all(isinstance(x, str) and x.strip() for x in raw_arms):
+            continue
+        if not isinstance(raw_varied, list) or not all(isinstance(x, str) and x.strip() for x in raw_varied):
+            continue
+        if not isinstance(raw_held_fixed, list) or not all(isinstance(x, str) and x.strip() for x in raw_held_fixed):
+            continue
+        arms = [x.strip() for x in raw_arms]
+        varied = [x.strip() for x in raw_varied]
+        held_fixed = [x.strip() for x in raw_held_fixed]
         if not arms:
             continue
         comp: dict[str, Any] = {
@@ -459,7 +534,10 @@ def _sanitize_comparisons(
             comp["finding"] = str(item.get("finding") or "").strip()
         else:
             comp["decision_rule"] = str(item.get("decision_rule") or "").strip()
-            if isinstance(item.get("estimated_cost_usd"), (int, float)):
+            if (
+                isinstance(item.get("estimated_cost_usd"), (int, float))
+                and not isinstance(item.get("estimated_cost_usd"), bool)
+            ):
                 est = float(item["estimated_cost_usd"])
                 comp["estimated_cost_usd"] = _clean_num(est)
                 comp["available_for_test_usd"] = unallocated_usd
@@ -481,8 +559,12 @@ def _sanitize_evidence_refs(
         for item in raw:
             if not isinstance(item, dict):
                 continue
-            sid = str(item.get("source_id") or "").strip()
-            detail = str(item.get("detail") or "").strip()
+            raw_sid = item.get("source_id")
+            raw_detail = item.get("detail")
+            if not isinstance(raw_sid, str) or not isinstance(raw_detail, str):
+                continue
+            sid = raw_sid.strip()
+            detail = raw_detail.strip()
             if sid in valid_source_ids and detail and sid not in seen:
                 seen.add(sid)
                 out.append({"source_id": sid, "detail": detail})
@@ -491,6 +573,25 @@ def _sanitize_evidence_refs(
             seen.add(fb["source_id"])
             out.append(fb)
     return out
+
+
+def _validate_llm_json_shape(raw: Any) -> bool:
+    """Reject malformed top-level LLM JSON before field-level sanitization."""
+    if not isinstance(raw, dict):
+        return False
+    required_arrays = (
+        "creative_recommendations",
+        "comparisons",
+        "evidence_refs",
+    )
+    if any(not isinstance(raw.get(key), list) for key in required_arrays):
+        return False
+    if not isinstance(raw.get("rationale"), str):
+        return False
+    override = raw.get("allocation_override")
+    if override is not None and not isinstance(override, list):
+        return False
+    return True
 
 
 def run_case(
@@ -530,7 +631,12 @@ def run_case(
         llm_meta["latency_ms"] = res["latency_ms"]
         llm_meta["attached_images"] = res.get("attached_images", llm_meta["attached_images"])
         if res["ok"] and isinstance(res["data"], dict):
-            raw_out = res["data"]
+            if _validate_llm_json_shape(res["data"]):
+                raw_out = res["data"]
+            else:
+                llm_meta["fallback_used"] = True
+                llm_meta["error"] = "LLM JSON did not match the required response schema."
+                raw_out = _deterministic_fallback(context, opt)
         else:
             llm_meta["fallback_used"] = True
             llm_meta["error"] = res.get("error")
@@ -540,8 +646,16 @@ def run_case(
         raw_out = _deterministic_fallback(context, opt)
 
     # Validate allocations (keep deterministic unless valid override returned)
-    override = _validate_allocations_override(raw_out.get("allocation_override"), context, opt)
-    allocations = override if override is not None else opt["allocations"]
+    override = validate_plan(
+        raw_out.get("allocation_override"),
+        context,
+        opt,
+        require_candidate_set=True,
+    ) if isinstance(raw_out.get("allocation_override"), list) else None
+    proposed = override if override is not None else opt["allocations"]
+    allocations = validate_plan(proposed, context, opt, require_candidate_set=True)
+    if allocations is None:
+        allocations = validate_plan(opt["allocations"], context, opt, require_candidate_set=True) or []
     unallocated = _clean_num(max(0.0, round(budget_usd - sum(a["allocation_usd"] for a in allocations), 2)))
 
     fallback_refs = _deterministic_evidence_refs(context, opt)
